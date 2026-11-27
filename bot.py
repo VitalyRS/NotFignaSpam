@@ -1,528 +1,22 @@
-import joblib
+import asyncio
 import html
-from aiogram import Bot, Dispatcher, types, Router, F
+import logging
+import os
+from datetime import datetime, timezone
+from typing import Any, Dict
+
+from aiogram import Bot, Dispatcher, F, Router, types
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
-import re
-from aiogram.exceptions import TelegramBadRequest
-import os
-import asyncio
-from typing import Dict, Any
-import asyncpg
-import json
-import logging
-from datetime import datetime, timezone
+
+from db import DatabaseManager
+from spam import CYR_TO_LAT, SpamDetector, TextProcessor, UserManager
+from web_dashboard import WebDashboard
 
 
-class DatabaseManager:
-    def __init__(self, dsn: str):
-        """
-        :param dsn: строка подключения к PostgreSQL
-        Пример: 'postgresql://user:pass@ep-xyz.neon.tech/db?sslmode=require'
-        """
-        self.dsn = dsn
-
-    async def _connect(self):
-        return await asyncpg.connect(dsn=self.dsn)
-
-    async def init_db(self):
-        """Создаёт таблицы users, bad_words и settings, если они не существуют"""
-        conn = await self._connect()
-        try:
-            await conn.execute('''
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id BIGINT PRIMARY KEY,
-                    username TEXT,
-                    user_handle TEXT,
-                    join_time TIMESTAMPTZ,
-                    notified BOOLEAN,
-                    status TEXT,
-                    text JSONB,
-                    text_id JSONB,
-                    restrict_reason TEXT
-                )
-            ''')
-            # Добавляем колонку restrict_reason если её нет (для существующих БД)
-            await conn.execute('''
-                DO $$
-                BEGIN
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_name = 'users' AND column_name = 'restrict_reason'
-                    ) THEN
-                        ALTER TABLE users ADD COLUMN restrict_reason TEXT;
-                    END IF;
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_name = 'users' AND column_name = 'clean_messages'
-                    ) THEN
-                        ALTER TABLE users ADD COLUMN clean_messages INTEGER DEFAULT 0;
-                    END IF;
-                END $$;
-            ''')
-            await conn.execute('''
-                CREATE TABLE IF NOT EXISTS bad_words (
-                    word TEXT PRIMARY KEY
-                )
-            ''')
-            # Таблица для настроек бота
-            await conn.execute('''
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT
-                )
-            ''')
-            # Таблица для флуд-контроля в подгруппах
-            await conn.execute('''
-                CREATE TABLE IF NOT EXISTS topic_limits (
-                    user_id BIGINT,
-                    topic_type TEXT,
-                    last_msg_time TIMESTAMPTZ,
-                    PRIMARY KEY (user_id, topic_type)
-                )
-            ''')
-            # Добавляем колонки username и user_handle в таблицу topic_limits (для миграции существующих БД)
-            await conn.execute('''
-                DO $$
-                BEGIN
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_name = 'topic_limits' AND column_name = 'username'
-                    ) THEN
-                        ALTER TABLE topic_limits ADD COLUMN username TEXT;
-                        ALTER TABLE topic_limits ADD COLUMN user_handle TEXT;
-                    END IF;
-                END $$;
-            ''')
-            # Таблица для пользователей/каналов без ограничений (/no_filter)
-            await conn.execute('''
-                CREATE TABLE IF NOT EXISTS no_filter_users (
-                    identifier TEXT PRIMARY KEY,
-                    added_by BIGINT,
-                    created_at TIMESTAMPTZ DEFAULT NOW()
-                )
-            ''')
-        finally:
-            await conn.close()
-
-    async def get_setting(self, key: str, default: str = None) -> str:
-        """Получает значение настройки по ключу"""
-        conn = await self._connect()
-        try:
-            row = await conn.fetchrow('SELECT value FROM settings WHERE key = $1', key)
-            return row['value'] if row else default
-        finally:
-            await conn.close()
-
-    async def set_setting(self, key: str, value: str):
-        """Устанавливает значение настройки"""
-        conn = await self._connect()
-        try:
-            await conn.execute('''
-                INSERT INTO settings (key, value) VALUES ($1, $2)
-                ON CONFLICT (key) DO UPDATE SET value = $2
-            ''', key, value)
-        finally:
-            await conn.close()
-
-    async def get_topic_map(self, thread_id: int) -> str:
-        return await self.get_setting(f'topic_map_{thread_id}')
-
-    async def set_topic_map(self, thread_id: int, topic_type: str):
-        await self.set_setting(f'topic_map_{thread_id}', topic_type)
-
-    async def check_topic_limit(self, user_id: int, topic_type: str, limit_hours: int, username: str = None, user_handle: str = None) -> bool:
-        """
-        Проверяет, прошло ли limit_hours с момента последнего сообщения пользователя в данном топике.
-        Если прошло (или сообщений не было) - обновляет время и имя и возвращает True.
-        Иначе возвращает False.
-        """
-        conn = await self._connect()
-        try:
-            now = datetime.now(timezone.utc)
-            row = await conn.fetchrow('''
-                SELECT last_msg_time FROM topic_limits 
-                WHERE user_id = $1 AND topic_type = $2
-            ''', user_id, topic_type)
-            
-            if row:
-                last_msg_time = row['last_msg_time']
-                if last_msg_time.tzinfo is None:
-                    last_msg_time = last_msg_time.replace(tzinfo=timezone.utc)
-                time_passed = now - last_msg_time
-                if time_passed.total_seconds() < limit_hours * 3600:
-                    return False
-                    
-            await conn.execute('''
-                INSERT INTO topic_limits (user_id, topic_type, last_msg_time, username, user_handle) 
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (user_id, topic_type) 
-                DO UPDATE SET last_msg_time = $3, username = $4, user_handle = $5
-            ''', user_id, topic_type, now, username, user_handle)
-            return True
-        finally:
-            await conn.close()
-
-    async def reset_topic_limit(self, user_id: int, topic_type: str):
-        """Сбрасывает лимит по времени для конкретного пользователя в топике."""
-        conn = await self._connect()
-        try:
-            await conn.execute('''
-                DELETE FROM topic_limits 
-                WHERE user_id = $1 AND topic_type = $2
-            ''', user_id, topic_type)
-        finally:
-            await conn.close()
-
-    async def get_all_topic_limits(self) -> list:
-        """Возвращает все текущие лимиты для отрисовки в дашборде."""
-        conn = await self._connect()
-        try:
-            rows = await conn.fetch('''
-                SELECT user_id, topic_type, last_msg_time, username, user_handle
-                FROM topic_limits 
-                ORDER BY last_msg_time DESC
-            ''')
-            return [dict(row) for row in rows]
-        finally:
-            await conn.close()
-
-    async def add_no_filter(self, identifier: str, added_by: int) -> bool:
-        """Добавляет ID или username в белый список без ограничений"""
-        conn = await self._connect()
-        try:
-            await conn.execute('''
-                INSERT INTO no_filter_users (identifier, added_by, created_at)
-                VALUES ($1, $2, NOW())
-                ON CONFLICT (identifier) DO NOTHING
-            ''', identifier, added_by)
-            return True
-        finally:
-            await conn.close()
-
-    async def remove_no_filter(self, identifier: str) -> bool:
-        """Удаляет ID или username из белого списка без ограничений"""
-        conn = await self._connect()
-        try:
-            res = await conn.execute('DELETE FROM no_filter_users WHERE identifier = $1', identifier)
-            return res != "DELETE 0"
-        finally:
-            await conn.close()
-
-    async def get_all_no_filter(self) -> list:
-        """Возвращает всех пользователей и каналы из белого списка без ограничений"""
-        conn = await self._connect()
-        try:
-            rows = await conn.fetch('SELECT identifier, added_by, created_at FROM no_filter_users ORDER BY created_at ASC')
-            return [dict(row) for row in rows]
-        finally:
-            await conn.close()
-
-    async def save_users_to_db(self, users: Dict[int, Dict]):
-        """
-        Сохраняет пользователей в БД
-        :param users: словарь {user_id: user_data}
-        """
-        conn = await self._connect()
-        try:
-            if not users:
-                await conn.execute("TRUNCATE TABLE users")
-                return
-
-            records = []
-            user_ids_in_dict = []
-            for user_id, data in users.items():
-                user_ids_in_dict.append(int(user_id))
-                records.append((
-                    int(user_id),
-                    data.get('username', ''),
-                    data.get('user_handle', ''),
-                    data.get('join_time', datetime.now(timezone.utc)),
-                    data.get('notified', False),
-                    data.get('status', 'unknown'),
-                    json.dumps(data.get('text', [])),  # Сериализуем список в JSON
-                    json.dumps(data.get('text_id', [])),  # Сериализуем список в JSON
-                    data.get('restrict_reason', None),  # Причина ограничения
-                    data.get('clean_messages', 0)
-                ))
-
-            async with conn.transaction():
-                await conn.execute('DELETE FROM users WHERE NOT (user_id = ANY($1::bigint[]))', user_ids_in_dict)
-                await conn.executemany('''
-                    INSERT INTO users (
-                        user_id, username, user_handle, join_time,
-                        notified, status, text, text_id, restrict_reason, clean_messages
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10)
-                    ON CONFLICT (user_id) DO UPDATE SET
-                        username = EXCLUDED.username,
-                        user_handle = EXCLUDED.user_handle,
-                        join_time = EXCLUDED.join_time,
-                        notified = EXCLUDED.notified,
-                        status = EXCLUDED.status,
-                        text = EXCLUDED.text,
-                        text_id = EXCLUDED.text_id,
-                        restrict_reason = EXCLUDED.restrict_reason,
-                        clean_messages = EXCLUDED.clean_messages
-                ''', records)
-        finally:
-            await conn.close()
-
-    async def load_users_from_db(self) -> Dict[int, Dict]:
-        """
-        Загружает всех пользователей из БД
-        :return: словарь {user_id: user_data}
-        """
-        conn = await self._connect()
-        try:
-            rows = await conn.fetch("SELECT * FROM users")
-            users = {}
-            for row in rows:
-                users[row['user_id']] = {
-                    'username': row['username'],
-                    'user_handle': row['user_handle'],
-                    'join_time': row['join_time'],
-                    'notified': row['notified'],
-                    'status': row['status'],
-                    'text': json.loads(row['text']) if row['text'] else [],  # Десериализуем JSON в список
-                    'text_id': json.loads(row['text_id']) if row['text_id'] else [],  # Десериализуем JSON в список
-                    'restrict_reason': row.get('restrict_reason'),  # Причина ограничения
-                    'clean_messages': row.get('clean_messages', 0)
-                }
-            return users
-        finally:
-            await conn.close()
-
-    async def save_bad_words(self, bad_words: list):
-        """
-        Сохраняет список плохих слов в БД
-        :param bad_words: список запрещённых слов
-        """
-        conn = await self._connect()
-        try:
-            await conn.execute("TRUNCATE TABLE bad_words")
-            records = [(word.lower(),) for word in bad_words]
-            await conn.executemany('INSERT INTO bad_words (word) VALUES ($1)', records)
-        finally:
-            await conn.close()
-
-    async def load_bad_words(self) -> list:
-        """
-        Загружает список плохих слов из БД
-        :return: список запрещённых слов
-        """
-        conn = await self._connect()
-        try:
-            rows = await conn.fetch('SELECT word FROM bad_words')
-            return [row['word'] for row in rows]
-        finally:
-            await conn.close()
-
-
-# Сопоставление похожих кириллических символов с латиницей
-CYR_TO_LAT = {
-    'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H',
-    'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'У': 'Y', 'Х': 'X',
-    'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'т': 't',
-    'у': 'y', 'х': 'x', 'д': 'd', 'Д': 'D', 'в': 'b', 'н': 'h'
-}
-class TextProcessor:
-
-
-    
-    @staticmethod
-    def fix_markdown(text: str) -> str:
-        special_chars = r"_*[]()~`>#+-=|{}.!"
-
-        parts = re.split(r'(```)', text)
-
-        for i in range(len(parts)):
-            if parts[i] != '```':
-                parts[i] = re.sub(r'([{}])'.format(re.escape(special_chars)), r'\\\1', parts[i])
-
-        text = "".join(parts)
-        def escape_markdown_links(m):
-            part1 = m.group(1)
-            part2 = m.group(2).replace(")", "\\)")
-            return f"[{part1}]\\({part2}\\)"
-
-        text = re.sub(r"\[(.*?)\]\((.*?)\)", escape_markdown_links, text)
-        # text = re.sub(r"\[(.*?)\]\((.*?)\)", lambda m: f"[{m.group(1)}]\\({m.group(2).replace(')', '\\)')}\\)", text)
-        return text
-        
-
-    @staticmethod
-    def normalize_text(text):
-        if not isinstance(text, str):
-            logging.warning(f"normalize_text получила не строку: {type(text)}. Попытка преобразования.")
-            text = str(text)
-
-        text = text.lower()
-        text = ''.join(ch for ch in text if ch.isalpha() or ch in ['#', ' ', '?', '\n'])
-        return text
-
-    @staticmethod
-    def count_non_latin_cyrillic(text):
-        if not isinstance(text, str):
-            return 0
-        # Match letters that are NOT in Basic Latin/Latin Ext/Cyrillic to avoid counting emojis and punctuation
-        return len(re.findall(r'[^\W\d_\u0000-\u024F\u0400-\u052F]', text))
-    @staticmethod
-    def normalize_text_cyr(text):
-        # Заменить кириллицу на похожие латинские символы
-        normalized = ''.join(CYR_TO_LAT.get(char, char) for char in text)
-        return normalized
-    @staticmethod
-    def contains_usdt_or_usdc(text):
-        # Нормализуем текст: заменим кириллицу -> латиницу
-        normalized = TextProcessor.normalize_text_cyr(text)
-
-        # Удалим все разделители между буквами
-        compacted = re.sub(r'[\s.\-_]', '', normalized)
-
-        # Приводим к верхнему регистру
-        compacted = compacted.upper()
-
-        # Ищем целевые строки
-        return 'USDT' in compacted or 'USDC' in compacted
-
-class SpamDetector:
-    def __init__(self):
-        self.vectorizer = None
-        self.model = None
-        self._load_models()
-
-    def _load_models(self):
-        try:
-            self.vectorizer = joblib.load("vectorSPAM.joblib")
-            self.model = joblib.load("modelSPAM.joblib")
-        except FileNotFoundError:
-            logging.error("Ошибка: Файлы модели 'vectorSPAM.joblib' или 'modelSPAM.joblib' не найдены.")
-        except Exception as e:
-            logging.error(f"Ошибка загрузки моделей: {e}", exc_info=True)
-
-    def make_spam_prediction(self, sample_text):
-        if not self.vectorizer or not self.model:
-            logging.warning("Модели для предсказания спама не загружены.")
-            return 0
-
-        try:
-            norm_text = TextProcessor.normalize_text(sample_text)
-            sample_tfidf = self.vectorizer.transform([norm_text])
-            prediction = self.model.predict(sample_tfidf)
-            return int(prediction[0])
-        except Exception as e:
-            logging.error(f"Ошибка в предсказании: {e}", exc_info=True)
-            return 0
-class UserManager:
-    def __init__(self, save_callback=None):
-        self.new_users: Dict[int, Dict[str, Any]] = {}  # Добавим type hint для ясности
-        self.new_users_lock = asyncio.Lock()
-        self.save_callback = save_callback
-        self.bad_nicknames = []
-
-    def _trigger_save(self):
-        if self.save_callback:
-            asyncio.create_task(self.save_callback())
-
-    async def add_user(self, user_id, user_data):
-        async with self.new_users_lock:
-            self.new_users[user_id] = user_data
-        self._trigger_save()
-
-    async def remove_user(self, user_id):
-        async with self.new_users_lock:
-            res = self.new_users.pop(user_id, None)
-        if res is not None:
-            self._trigger_save()
-        return res
-
-    async def update_user_text(self, user_id, text, text_id):
-        async with self.new_users_lock:
-            if user_id in self.new_users:
-                self.new_users[user_id]['text'].append(text)
-                self.new_users[user_id]['text_id'].append(text_id)
-
-    async def increment_clean_messages(self, user_id) -> int:
-        """Увеличивает счётчик чистых сообщений. Возвращает новое значение."""
-        async with self.new_users_lock:
-            if user_id in self.new_users:
-                self.new_users[user_id]['clean_messages'] = self.new_users[user_id].get('clean_messages', 0) + 1
-                new_count = self.new_users[user_id]['clean_messages']
-            else:
-                new_count = 0
-                
-        if new_count > 0:
-            self._trigger_save()
-            
-        return new_count
-
-    async def add_bad_nickname(self, nickname):
-        if nickname not in self.bad_nicknames:
-            self.bad_nicknames.append(nickname)
-            return True
-        return False
-
-    async def get_bad_nicknames(self):
-        return self.bad_nicknames
-
-    async def remove_bad_nickname(self, nickname):
-        if nickname in self.bad_nicknames:
-            self.bad_nicknames.remove(nickname)
-            return True
-        return False
-
-    # Карантин для новых пользователей: 7 дней (в секундах)
-    QUARANTINE_SECONDS = 7 * 24 * 60 * 60  # 604800 секунд = 7 дней
-
-    async def clean_old_users(self):
-        now = datetime.now(timezone.utc)
-        removed_count = 0
-        user_ids_to_remove = [] # Собираем ID для удаления вне итерации
-        async with self.new_users_lock:
-            # Сначала собираем ID для удаления
-            for user_id, data in self.new_users.items():
-                join_time = data.get("join_time")
-                if isinstance(join_time, datetime):
-                     # Убедимся, что время в UTC
-                    join_time_utc = join_time.astimezone(timezone.utc)
-                    if (now - join_time_utc).total_seconds() > self.QUARANTINE_SECONDS:  # 7 дней
-                        user_ids_to_remove.append(user_id)
-                else:
-                    logging.warning(f"Некорректное время join_time у user_id {user_id}, пользователь будет удален.")
-                    user_ids_to_remove.append(user_id) # Удаляем пользователей с невалидным временем
-
-            # Теперь удаляем по собранным ID
-            for user_id in user_ids_to_remove:
-                if user_id in self.new_users: # Доп. проверка на всякий случай
-                    del self.new_users[user_id]
-                    removed_count += 1
-                    logging.info(f"Удален старый пользователь {user_id} из отслеживания.")
-
-        return removed_count
-
-    async def update_user_status(self, user_id, new_status, restrict_reason=None):
-        """Обновляет статус пользователя по его ID и опционально причину ограничения"""
-        updated = False
-        async with self.new_users_lock:
-            if user_id in self.new_users:
-                self.new_users[user_id]['status'] = new_status
-                if restrict_reason:
-                    self.new_users[user_id]['restrict_reason'] = restrict_reason
-                updated = True
-                
-        if updated:
-            self._trigger_save()
-            
-        return updated
-
-        # !!! НОВЫЙ МЕТОД !!!
-
-    async def get_all_users_data(self) -> dict:
-        """Возвращает копию словаря отслеживаемых пользователей."""
-        async with self.new_users_lock:
-            return self.new_users.copy()  # Возвращаем копию для безопасности
 class TelegramBot:
     # Дефолтное сообщение при выходе из карантина
     DEFAULT_QUARANTINE_EXIT_MSG = "Вы вышли с карантина, вам даны полные права"
@@ -537,6 +31,13 @@ class TelegramBot:
 
     # ID чата, куда пересылаются сообщения из всех прочих чатов (не TARGET)
     FORWARD_CHAT_ID = -5180070081
+
+    # Окно досылки фото и других материалов в топике ads после валидного поста (сек)
+    ADS_GRACE_SECONDS = 180
+    # Буфер сборки альбома (media_group_id) перед проверкой правил топика (сек)
+    ALBUM_BUFFER_SECONDS = 1.2
+    # Время кеширования списка администраторов целевого чата (сек)
+    ADMIN_CACHE_TTL = 600
 
     def __init__(self):
         self.bot = Bot(token=os.environ.get("TELEGRAM_BOT_TOKEN"))
@@ -554,14 +55,49 @@ class TelegramBot:
         # Кастомное сообщение при выходе из карантина (загружается из БД)
         self.quarantine_exit_msg = self.DEFAULT_QUARANTINE_EXIT_MSG
         self.no_filter_set = set()
+        self._save_lock = asyncio.Lock()
+        self._topic_map_cache: Dict[int, Any] = {}
+        self._media_group_buffers: Dict[str, list] = {}
+        self._media_group_lock = asyncio.Lock()
+        self._admin_ids_cache: set = set()
+        self._admin_cache_updated_at: float = 0.0
+        self._admin_cache_lock = asyncio.Lock()
 
         self.spam_detector = SpamDetector()
-        dsn=os.environ.get("DSN")
+        dsn = os.environ.get("DSN")
         self.db_manager = DatabaseManager(dsn)
-        # bad_words=await self.db_manager.load_bad_words()
-        #
         self.user_manager = UserManager(save_callback=self.save_user_state)
+        self.dashboard = WebDashboard(self)
         self._register_handlers()
+
+    async def is_chat_admin(self, user_id: int) -> bool:
+        """Проверяет, является ли пользователь администратором целевого чата (с кешем на 10 минут)."""
+        if not user_id:
+            return False
+        if user_id == self.master_id:
+            return True
+        now_ts = asyncio.get_running_loop().time()
+        if now_ts - self._admin_cache_updated_at > self.ADMIN_CACHE_TTL:
+            async with self._admin_cache_lock:
+                now_ts = asyncio.get_running_loop().time()
+                if now_ts - self._admin_cache_updated_at > self.ADMIN_CACHE_TTL:
+                    try:
+                        admins = await self.bot.get_chat_administrators(self.target_chat_id)
+                        self._admin_ids_cache = {a.user.id for a in admins if getattr(a, 'user', None)}
+                        self._admin_cache_updated_at = now_ts
+                    except Exception as e:
+                        logging.warning(f"Не удалось обновить кеш админов чата {self.target_chat_id}: {e}")
+        return user_id in self._admin_ids_cache
+
+    async def get_topic_type_cached(self, thread_id: int):
+        """Возвращает тип топика из кеша или БД."""
+        if not thread_id:
+            return None
+        if thread_id in self._topic_map_cache:
+            return self._topic_map_cache[thread_id]
+        topic_type = await self.db_manager.get_topic_map(thread_id)
+        self._topic_map_cache[thread_id] = topic_type
+        return topic_type
 
     async def notify_master(self, text: str, parse_mode: str = None, bot_instance=None, reply_markup=None):
         """Отправляет сообщение администратору, учитывая возможный топик (подгруппу)."""
@@ -573,9 +109,19 @@ class TelegramBot:
             kwargs["reply_markup"] = reply_markup
         if getattr(self, "master_thread_id", None):
             kwargs["message_thread_id"] = self.master_thread_id
-            
+
         try:
             await bot_to_use.send_message(**kwargs)
+        except TelegramBadRequest as e:
+            if parse_mode:
+                logging.warning(f"Ошибка форматирования ({parse_mode}) при отправке мастеру: {e}. Повтор без parse_mode.")
+                kwargs.pop("parse_mode", None)
+                try:
+                    await bot_to_use.send_message(**kwargs)
+                except Exception as e2:
+                    logging.error(f"Ошибка повторной отправки сообщения мастеру: {e2}")
+            else:
+                logging.error(f"Ошибка отправки сообщения мастеру: {e}")
         except Exception as e:
             logging.error(f"Ошибка отправки сообщения мастеру: {e}")
 
@@ -587,8 +133,39 @@ class TelegramBot:
         except Exception as e:
             logging.error(f"Ошибка при удалении временного сообщения: {e}")
 
-    async def send_quarantine_warning(self, chat_id: int, reply_to_message_id: int = None):
-        """Отправляет предупреждение Дяди Стёпы в чат и удаляет его через 30 секунд."""
+    async def _safe_delete_message(self, message: types.Message):
+        """Безопасно удаляет сообщение, не прерывая обработку при ошибке."""
+        try:
+            await message.delete()
+        except TelegramBadRequest as e:
+            if "message to delete not found" not in str(e).lower():
+                logging.error(f"Ошибка удаления сообщения {message.message_id}: {e}")
+        except Exception as e:
+            logging.error(f"Непредвиденная ошибка удаления сообщения {message.message_id}: {e}")
+
+    async def _send_temp_topic_warning(self, message: types.Message, html_text: str, delay_seconds: int = 30):
+        """Отправляет временное HTML-предупреждение в топик и удаляет его через delay_seconds."""
+        warn_msg = None
+        try:
+            warn_msg = await message.reply(html_text, parse_mode="HTML")
+        except Exception as e:
+            logging.warning(f"Не удалось ответить на сообщение {message.message_id}: {e}. Пробуем отправить в топик напрямую.")
+            try:
+                kwargs = {
+                    "chat_id": message.chat.id,
+                    "text": html_text,
+                    "parse_mode": "HTML",
+                }
+                if message.message_thread_id:
+                    kwargs["message_thread_id"] = message.message_thread_id
+                warn_msg = await self.bot.send_message(**kwargs)
+            except Exception as e2:
+                logging.error(f"Ошибка отправки предупреждения в топик: {e2}")
+        if warn_msg:
+            asyncio.create_task(self.delete_message_delayed(warn_msg.chat.id, warn_msg.message_id, delay_seconds))
+
+    async def send_quarantine_warning(self, chat_id: int, reply_to_message_id: int = None, message_thread_id: int = None):
+        """Отправляет предупреждение Дяди Стёпы в чат/топик и удаляет его через 30 секунд."""
         try:
             kwargs = {
                 "chat_id": chat_id,
@@ -597,6 +174,8 @@ class TelegramBot:
             }
             if reply_to_message_id:
                 kwargs["reply_to_message_id"] = reply_to_message_id
+            if message_thread_id:
+                kwargs["message_thread_id"] = message_thread_id
             warn_msg = await self.bot.send_message(**kwargs)
             asyncio.create_task(self.delete_message_delayed(chat_id, warn_msg.message_id, 30))
         except Exception as e:
@@ -637,7 +216,9 @@ class TelegramBot:
         self.router.message(F.photo | F.video | F.audio | F.document |
                             F.sticker | F.location | F.contact |
                             F.animation | F.voice | F.video_note |
-                            F.poll | F.dice | F.game | F.venue)(self.handle_media)
+                            F.poll | F.dice | F.game | F.venue |
+                            F.story | F.paid_media)(self.handle_media)
+        self.router.edited_message(F.text | F.caption)(self.handle_edited_message)
         self.router.callback_query(F.data.startswith('restore:'))(self.handle_restore_callback)
 
         self.dp.startup.register(self.on_startup)
@@ -851,6 +432,7 @@ class TelegramBot:
             
         try:
             await self.db_manager.set_topic_map(thread_id, topic_type)
+            self._topic_map_cache[thread_id] = topic_type
             await message.reply(f"✅ Топик ID {thread_id} успешно привязан к типу `{topic_type}`!", parse_mode="Markdown")
             logging.info(f"Мастер привязал топик {thread_id} к типу {topic_type}")
         except Exception as e:
@@ -1095,21 +677,119 @@ class TelegramBot:
             logging.error(f"Ошибка при отправке сообщения в чат {chat_id}: {e}", exc_info=True)
             await message.reply(f"❌ Ошибка при отправке сообщения: {e}")
 
+    async def _process_media_group(self, media_group_id: str, topic_type: str):
+        """Собирает все сообщения альбома (media_group_id) и проверяет их целиком."""
+        await asyncio.sleep(self.ALBUM_BUFFER_SECONDS)
+        async with self._media_group_lock:
+            messages = self._media_group_buffers.pop(media_group_id, [])
+
+        if not messages:
+            return
+
+        first_msg = messages[0]
+        if not first_msg.from_user:
+            return
+
+        user_id = first_msg.from_user.id
+        first_name = html.escape(first_msg.from_user.first_name or "пользователь")
+        username = first_msg.from_user.username
+
+        try:
+            combined_text = "\n".join(
+                (m.caption or m.text or "").lower() for m in messages
+            )
+
+            # Проверка USDT/USDC в подписях альбома для пользователей на карантине
+            async with self.user_manager.new_users_lock:
+                quarantine_user = self.user_manager.new_users.get(user_id)
+            if quarantine_user and TextProcessor.contains_usdt_or_usdc(combined_text):
+                for m in messages:
+                    await self._safe_delete_message(m)
+                await self.send_quarantine_warning(first_msg.chat.id, message_thread_id=first_msg.message_thread_id)
+                try:
+                    await self.bot.restrict_chat_member(
+                        first_msg.chat.id, user_id, permissions=types.ChatPermissions(can_send_messages=False)
+                    )
+                    await self.user_manager.update_user_status(user_id, "restricted", "USDT/USDC (подпись медиа)")
+                except Exception as e:
+                    logging.error(f"Ошибка ограничения {user_id} за USDT/USDC в альбоме: {e}")
+                kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="✅ Разблокировать и снять с карантина", callback_data=f"restore:{user_id}")
+                ]])
+                await self.notify_master(
+                    f"🚫 Пользователь {html.escape(quarantine_user.get('username') or 'N/A')} (<code>{user_id}</code>) "
+                    f"ограничен в топике <b>{html.escape(topic_type)}</b>.\nПричина: <b>USDT/USDC в подписи альбома</b>\n"
+                    f"<pre>{html.escape(combined_text[:1000])}</pre>",
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                )
+                return
+
+            # В топике ads проверяем окно досылки (180 сек) — если активно, пропускаем весь альбом
+            if topic_type == 'ads':
+                if await self.db_manager.is_in_topic_grace(user_id, 'ads', self.ADS_GRACE_SECONDS):
+                    return
+
+            if topic_type == 'parcels':
+                tags = ['#ищу', '#передам', '#еду', '#куда', '#из', '#возьму']
+                topic_title = "Посылки"
+                limit_hours = 72
+            elif topic_type == 'ads':
+                tags = ['#услуги', '#работа', '#квартира']
+                topic_title = "Объявления"
+                limit_hours = 24
+            else:
+                return
+
+            if not any(tag in combined_text for tag in tags):
+                tags_html = ", ".join(f"<code>{t}</code>" for t in tags)
+                extra_hint = (
+                    "\n💡 После отправки сообщения с тегом у вас будет 3 минуты, чтобы дослать остальные фото и материалы."
+                    if topic_type == 'ads' else ""
+                )
+                await self._send_temp_topic_warning(
+                    first_msg,
+                    f"⚠️ Привет, {first_name}! В топике «{topic_title}» обязательно использование хотя бы одного из тегов: {tags_html}.\n\n"
+                    f"Ваше сообщение было удалено. Пожалуйста, добавьте тег и отправьте снова.{extra_hint}"
+                )
+                for m in messages:
+                    await self._safe_delete_message(m)
+                return
+
+            allowed = await self.db_manager.check_topic_limit(
+                user_id, topic_type, limit_hours, first_msg.from_user.first_name, username
+            )
+            if not allowed:
+                await self._send_temp_topic_warning(
+                    first_msg,
+                    f"⏳ Привет, {first_name}! В топике «{topic_title}» можно писать не чаще 1 раза в {limit_hours} часа.\n\n"
+                    f"Ваше сообщение было удалено. Пожалуйста, подождите перед следующей публикацией."
+                )
+                for m in messages:
+                    await self._safe_delete_message(m)
+                return
+        except Exception as e:
+            logging.error(f"Ошибка при обработке альбома {media_group_id} в топике {topic_type}: {e}", exc_info=True)
+
     async def check_topic_rules(self, message: types.Message) -> bool:
-        """Проверяет правила подгрупп для сообщения. Возвращает True, если сообщение было удалено."""
+        """Проверяет правила подгрупп для сообщения. Возвращает True, если сообщение было удалено или взято в буфер альбома."""
         if message.chat.id != self.target_chat_id:
             return False
 
         user_id = message.from_user.id if message.from_user else None
         username = message.from_user.username if message.from_user else None
-        if user_id == self.master_id or self.is_user_no_filter(user_id, username, message.sender_chat):
+        if (
+            user_id == self.master_id
+            or self.is_user_no_filter(user_id, username, message.sender_chat)
+            or await self.is_chat_admin(user_id)
+        ):
             return False
-            
+
         thread_id = message.message_thread_id
         if not thread_id:
             return False
-            
-        topic_type = await self.db_manager.get_topic_map(thread_id)
+
+        topic_type = await self.get_topic_type_cached(thread_id)
         if not topic_type:
             return False
 
@@ -1119,81 +799,107 @@ class TelegramBot:
         elif message.caption:
             msg_tags = message.caption.lower()
 
+        first_name = html.escape(message.from_user.first_name or "пользователь") if message.from_user else "пользователь"
+
         try:
+            # news: только для чтения (кроме master_id и /no_filter)
+            if topic_type == 'news':
+                await self._send_temp_topic_warning(
+                    message,
+                    f"📢 Привет, {first_name}! Раздел «Новости и Налоги» работает в режиме «только чтение».\n"
+                    f"Обсуждение новостей переносим в «Болталку»."
+                )
+                await self._safe_delete_message(message)
+                return True
+
             # visa, sos, feedback: no video, video_note, voice
             if topic_type in ['visa', 'sos', 'feedback']:
                 if message.video or message.video_note or message.voice:
-                    await message.delete()
+                    await self._safe_delete_message(message)
                     return True
 
             # parcels: no video_note, voice
             if topic_type == 'parcels':
                 if message.video_note or message.voice:
-                    await message.delete()
+                    await self._safe_delete_message(message)
                     return True
 
-                # Фото/видео без подписи в составе альбома — пропускаем полностью.
-                # Тег и флуд-контроль уже сработают на фото с подписью (первом сообщении альбома).
-                # Без этого check_topic_limit срабатывает на каждое фото альбома и банит за флуд.
-                if message.media_group_id and not msg_tags:
+                if not message.from_user:
                     return False
+
+                # Альбом (media_group_id) — буферизуем и проверяем целиком
+                if message.media_group_id:
+                    async with self._media_group_lock:
+                        is_first = message.media_group_id not in self._media_group_buffers
+                        self._media_group_buffers.setdefault(message.media_group_id, []).append(message)
+                    if is_first:
+                        asyncio.create_task(self._process_media_group(message.media_group_id, topic_type))
+                    return True
 
                 # Tag validation
                 tags = ['#ищу', '#передам', '#еду', '#куда', '#из', '#возьму']
                 if not any(tag in msg_tags for tag in tags):
-                    warn_msg = await message.reply(
-                         f"⚠️ Привет, {message.from_user.first_name}! В топике «Посылки» обязательно использование хотя бы одного из тегов: "
-                         f"`" + "`, `".join(tags) + "`.\n\n"
-                         f"Ваше сообщение было удалено. Пожалуйста, добавьте тег и отправьте снова.",
-                         parse_mode="Markdown"
+                    tags_html = ", ".join(f"<code>{t}</code>" for t in tags)
+                    await self._send_temp_topic_warning(
+                        message,
+                        f"⚠️ Привет, {first_name}! В топике «Посылки» обязательно использование хотя бы одного из тегов: {tags_html}.\n\n"
+                        f"Ваше сообщение было удалено. Пожалуйста, добавьте тег и отправьте снова."
                     )
-                    await message.delete()
-                    asyncio.create_task(self.delete_message_delayed(warn_msg.chat.id, warn_msg.message_id, 30))
+                    await self._safe_delete_message(message)
                     return True
 
-                # Flood control 72h (только для основного сообщения с тегом/подписью)
+                # Flood control 72h
                 if not await self.db_manager.check_topic_limit(user_id, topic_type, 72, message.from_user.first_name, message.from_user.username):
-                    warn_msg = await message.reply(
-                         f"⏳ Привет, {message.from_user.first_name}! В топике «Посылки» можно писать не чаще 1 раза в 72 часа.\n\n"
-                         f"Ваше сообщение было удалено. Пожалуйста, подождите перед следующей публикацией.",
-                         parse_mode="Markdown"
+                    await self._send_temp_topic_warning(
+                        message,
+                        f"⏳ Привет, {first_name}! В топике «Посылки» можно писать не чаще 1 раза в 72 часа.\n\n"
+                        f"Ваше сообщение было удалено. Пожалуйста, подождите перед следующей публикацией."
                     )
-                    await message.delete()
-                    asyncio.create_task(self.delete_message_delayed(warn_msg.chat.id, warn_msg.message_id, 30))
+                    await self._safe_delete_message(message)
                     return True
 
             if topic_type == 'ads':
-                # Фото/видео без подписи в составе альбома — пропускаем полностью.
-                # Тег и флуд-контроль уже сработают на фото с подписью (первом сообщении альбома).
-                if message.media_group_id and not msg_tags:
+                if not message.from_user:
+                    return False
+
+                # Альбом (media_group_id) — буферизуем и проверяем целиком
+                if message.media_group_id:
+                    async with self._media_group_lock:
+                        is_first = message.media_group_id not in self._media_group_buffers
+                        self._media_group_buffers.setdefault(message.media_group_id, []).append(message)
+                    if is_first:
+                        asyncio.create_task(self._process_media_group(message.media_group_id, topic_type))
+                    return True
+
+                # Окно досылки материалов (180 сек после первого валидного поста с тегом)
+                if await self.db_manager.is_in_topic_grace(user_id, 'ads', self.ADS_GRACE_SECONDS):
                     return False
 
                 tags = ['#услуги', '#работа', '#квартира']
                 if not any(tag in msg_tags for tag in tags):
-                    warn_msg = await message.reply(
-                         f"⚠️ Привет, {message.from_user.first_name}! В топике «Объявления» обязательно использование хотя бы одного из тегов: "
-                         f"`" + "`, `".join(tags) + "`.\n\n"
-                         f"Ваше сообщение было удалено. Пожалуйста, добавьте тег и отправьте снова.",
-                         parse_mode="Markdown"
+                    tags_html = ", ".join(f"<code>{t}</code>" for t in tags)
+                    await self._send_temp_topic_warning(
+                        message,
+                        f"⚠️ Привет, {first_name}! В топике «Объявления» обязательно использование хотя бы одного из тегов: {tags_html}.\n\n"
+                        f"Ваше сообщение было удалено. Пожалуйста, добавьте тег и отправьте снова.\n"
+                        f"💡 После отправки сообщения с тегом у вас будет 3 минуты, чтобы дослать остальные фото и материалы."
                     )
-                    await message.delete()
-                    asyncio.create_task(self.delete_message_delayed(warn_msg.chat.id, warn_msg.message_id, 30))
+                    await self._safe_delete_message(message)
                     return True
 
-                # Flood control 24h (только для основного сообщения с тегом/подписью)
+                # Flood control 24h
                 if not await self.db_manager.check_topic_limit(user_id, topic_type, 24, message.from_user.first_name, message.from_user.username):
-                    warn_msg = await message.reply(
-                         f"⏳ Привет, {message.from_user.first_name}! В топике «Объявления» можно писать не чаще 1 раза в 24 часа.\n\n"
-                         f"Ваше сообщение было удалено. Пожалуйста, подождите перед следующей публикацией.",
-                         parse_mode="Markdown"
+                    await self._send_temp_topic_warning(
+                        message,
+                        f"⏳ Привет, {first_name}! В топике «Объявления» можно писать не чаще 1 раза в 24 часа.\n\n"
+                        f"Ваше сообщение было удалено. Пожалуйста, подождите перед следующей публикацией."
                     )
-                    await message.delete()
-                    asyncio.create_task(self.delete_message_delayed(warn_msg.chat.id, warn_msg.message_id, 30))
+                    await self._safe_delete_message(message)
                     return True
 
         except Exception as e:
-            logging.error(f"Ошибка при удалении сообщения в топике {topic_type}: {e}")
-            
+            logging.error(f"Ошибка при проверке правил топика {topic_type}: {e}", exc_info=True)
+
         return False
 
     async def add_nickname(self, message: types.Message):
@@ -1207,6 +913,10 @@ class TelegramBot:
 
         nickname = command_parts[1]
         if await self.user_manager.add_bad_nickname(nickname):
+            try:
+                await self.db_manager.save_bad_words(self.user_manager.bad_nicknames)
+            except Exception as e:
+                logging.error(f"Ошибка сохранения bad_words после /suka: {e}")
             await message.reply(f"Никнейм '{nickname}' добавлен в список плохих.")
             logging.info(f"Мастер {message.from_user.id} добавил никнейм: {nickname}")
         else:
@@ -1223,6 +933,10 @@ class TelegramBot:
 
         nickname = command_parts[1]
         if await self.user_manager.remove_bad_nickname(nickname):
+            try:
+                await self.db_manager.save_bad_words(self.user_manager.bad_nicknames)
+            except Exception as e:
+                logging.error(f"Ошибка сохранения bad_words после /sukan: {e}")
             await message.reply(f"Никнейм '{nickname}' удален из списка плохих.")
             logging.info(f"Мастер {message.from_user.id} удалил никнейм: {nickname}")
         else:
@@ -1251,8 +965,8 @@ class TelegramBot:
                         'join_time']
 
                     # Экранируем специальные символы для Markdown
-                username = data['username'].replace('*', '\\*').replace('_', '\\_')
-                user_handle = data['user_handle'].replace('*', '\\*').replace('_', '\\_')
+                username = (data.get('username') or 'N/A').replace('*', '\\*').replace('_', '\\_')
+                user_handle = (data.get('user_handle') or '').replace('*', '\\*').replace('_', '\\_')
 
                 message_lines.append(
                     f"🔹 *ID*: `{user_id}`\n"
@@ -1263,7 +977,7 @@ class TelegramBot:
                     )
 
                 for i, text in enumerate(data['text'], 1):
-                    escaped_text = text.replace('`', '\\`').replace('*', '\\*')
+                    escaped_text = str(text).replace('`', '\\`').replace('*', '\\*')
                     message_lines.append(
                         f"      {i}. `{escaped_text[:100]}{'...' if len(escaped_text) > 100 else ''}`\n")
 
@@ -1281,7 +995,10 @@ class TelegramBot:
 
         # Получаем список ID из сообщения
         try:
-            user_ids = [int(uid.strip()) for uid in message.text.split()[1].split(',')]
+            parts = message.text.split(maxsplit=1)
+            user_ids = [int(uid.strip()) for uid in parts[1].split(',') if uid.strip()]
+            if not user_ids:
+                raise ValueError("Пустой список ID")
         except (IndexError, ValueError):
             await message.reply("❌ Неверный формат. Пример: /restrict 12345,67890,112233")
             return
@@ -1312,6 +1029,7 @@ class TelegramBot:
                         can_pin_messages=False
                     )
                 )
+                await self.user_manager.update_user_status(user_id, "restricted", "Ограничен админом")
                 success_count += 1
                 results.append(f"✅ {user_id} - успешно ограничен")
             except TelegramBadRequest as e:
@@ -1351,16 +1069,22 @@ class TelegramBot:
         if message.from_user.id != self.master_id:
             return
 
-
-        async with self.user_manager.new_users_lock:
-            users_data = self.user_manager.new_users.copy()
+        users_data = await self.user_manager.get_all_users_data()
         users_with_text = self.format_users_message(users_data)
 
-        # print(users_with_text)
-        await self.notify_master(
-            text=users_with_text,
-            parse_mode="Markdown"
-        )
+        # Разбиваем длинный отчёт на части до 4000 символов (лимит Telegram 4096)
+        chunk = []
+        chunk_len = 0
+        for line in users_with_text.splitlines(keepends=True):
+            if chunk_len + len(line) > 4000 and chunk:
+                await self.notify_master(text="".join(chunk), parse_mode="Markdown")
+                chunk = [line]
+                chunk_len = len(line)
+            else:
+                chunk.append(line)
+                chunk_len += len(line)
+        if chunk:
+            await self.notify_master(text="".join(chunk), parse_mode="Markdown")
 
 
 
@@ -1413,6 +1137,87 @@ class TelegramBot:
                         )
             elif new_status=="restricted":
                 await self.user_manager.update_user_status( user_id, new_status)
+
+    def _format_master_quarantine_report(self, time_passed, chat_display, sender_id, user_data, topic_name, message_id, text, reason_str) -> str:
+        """Формирует HTML-отчёт для администратора без риска сломать Markdown-парсинг."""
+        return (
+            f"Сообщение от нового пользователя ({html.escape(str(time_passed).split('.')[0])} после входа):\n"
+            f"ID chat: <code>{html.escape(str(chat_display))}</code>\n"
+            f"ID: <code>{sender_id}</code>\n"
+            f"Имя: {html.escape(str(user_data.get('username') or 'N/A'))}\n"
+            f"Хэндл: {html.escape(str(user_data.get('user_handle') or 'N/A'))}\n"
+            f"Топик: {html.escape(str(topic_name))}\n"
+            f"Текст (ID: {message_id}):\n<pre>{html.escape(text[:3000])}</pre>\n"
+            f"Причина: <b>{html.escape(str(reason_str))}</b>"
+        )
+
+    async def handle_edited_message(self, message: types.Message):
+        """Проверяет отредактированные сообщения пользователей на карантине (защита от обхода спам-фильтра)."""
+        if message.chat.id != self.target_chat_id or not message.from_user:
+            return
+        sender_id = message.from_user.id
+        if (
+            sender_id == self.master_id
+            or self.is_user_no_filter(sender_id, message.from_user.username, message.sender_chat)
+            or await self.is_chat_admin(sender_id)
+        ):
+            return
+
+        async with self.user_manager.new_users_lock:
+            user_data = self.user_manager.new_users.get(sender_id)
+        if not user_data:
+            return
+
+        thread_id = message.message_thread_id
+        topic_type = await self.get_topic_type_cached(thread_id) if thread_id else None
+        if topic_type in ['ads', 'parcels']:
+            return
+
+        text = message.text or message.caption or ""
+        entities = message.entities or message.caption_entities
+        has_link_preview = getattr(message, 'link_preview_options', None) and getattr(message.link_preview_options, 'url', None)
+
+        reason_str = None
+        if has_link_preview:
+            reason_str = "Редактирование: скрытая ссылка (Link Preview)"
+        elif entities:
+            reason_str = "Редактирование: Entities (ссылки/форматирование)"
+        elif TextProcessor.count_non_latin_cyrillic(text) > 5:
+            reason_str = "Редактирование: спецсимволы (не лат/кир)"
+        elif TextProcessor.contains_usdt_or_usdc(text):
+            reason_str = "Редактирование: USDT/USDC"
+        elif self.spam_detector.make_spam_prediction(text) == 1:
+            reason_str = "Редактирование: ML-спам детектор"
+
+        if not reason_str:
+            return
+
+        chat_id = message.chat.id
+        chat_title = message.chat.title or message.chat.full_name or ""
+        chat_username = f" (@{message.chat.username})" if message.chat.username else ""
+        chat_info_str = f"{chat_title}{chat_username}".strip()
+        chat_display = f"{chat_id} ({chat_info_str})" if chat_info_str else str(chat_id)
+        time_joined = user_data.get("join_time", datetime.now(timezone.utc))
+        if time_joined.tzinfo is None:
+            time_joined = time_joined.replace(tzinfo=timezone.utc)
+        time_passed = datetime.now(timezone.utc) - time_joined
+
+        await self._safe_delete_message(message)
+        await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
+        permissions = types.ChatPermissions(can_send_messages=False)
+        try:
+            await self.bot.restrict_chat_member(chat_id, sender_id, permissions=permissions)
+            await self.user_manager.update_user_status(sender_id, "restricted", reason_str)
+        except Exception as e:
+            logging.error(f"Ошибка ограничения {sender_id} после редактирования: {e}")
+
+        report = self._format_master_quarantine_report(
+            time_passed, chat_display, sender_id, user_data, topic_type or "Обычный чат", message.message_id, text, reason_str
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Разблокировать и снять с карантина", callback_data=f"restore:{sender_id}")
+        ]])
+        await self.notify_master(report, parse_mode="HTML", reply_markup=kb)
 
     async def handle_message(self, message: types.Message):
         chat_id = message.chat.id
@@ -1496,7 +1301,7 @@ class TelegramBot:
         thread_id = message.message_thread_id
         topic_name = "Обычный чат"
         if thread_id:
-            topic_type = await self.db_manager.get_topic_map(thread_id)
+            topic_type = await self.get_topic_type_cached(thread_id)
             if topic_type:
                 topic_name = topic_type
 
@@ -1534,33 +1339,22 @@ class TelegramBot:
             else:
                 reason_str = "Entities (ссылки/форматирование)"
 
-            # Формирование отчета для админа (добавим флаг повтора)
-            msg_to_master_lines = [
-                f"Сообщение от нового пользователя ({str(time_passed).split('.')[0]} после входа):",
-                f"ID chat: {chat_display}",
-                f"ID: {sender_id}",
-                f"Имя: {user_data.get('username', 'N/A')}",
-                f"Хэндл: {user_data.get('user_handle', 'N/A')}",
-                f"Топик: {topic_name}",
-                f"Текст (ID: {message.message_id}):\n```\n{text}\n```",  # Не экранируем Markdown для логов/принта
-                reason_str
-            ]
-            await message.delete()
-            # Отправляем предупреждение Дяди Стёпы в чат с автоудалением через 30 секунд
-            await self.send_quarantine_warning(chat_id)
+            await self._safe_delete_message(message)
+            # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
+            await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
             permissions = types.ChatPermissions(can_send_messages=False)
             await self.bot.restrict_chat_member(chat_id, sender_id, permissions=permissions)
             logging.info(f"Пользователь {sender_id} ограничен (только чтение). Причина: {reason_str}")
             # Обновляем статус в менеджере ПОСЛЕ успешного ограничения
             await self.user_manager.update_user_status(sender_id, "restricted", reason_str)
 
-            final_msg_to_master = "\n".join(msg_to_master_lines)
-            # Экранируем для Markdown (TextProcessor.fix_markdown - ваша функция)
-            formatted_report = TextProcessor.fix_markdown(final_msg_to_master)
+            formatted_report = self._format_master_quarantine_report(
+                time_passed, chat_display, sender_id, user_data, topic_name, message.message_id, text, reason_str
+            )
             kb = InlineKeyboardMarkup(inline_keyboard=[[
                InlineKeyboardButton(text="✅ Разблокировать и снять с карантина", callback_data=f"restore:{sender_id}")
             ]])
-            await self.notify_master(formatted_report, parse_mode="Markdown", reply_markup=kb)
+            await self.notify_master(formatted_report, parse_mode="HTML", reply_markup=kb)
 
             return
 
@@ -1570,65 +1364,43 @@ class TelegramBot:
         # --- Обработка нового пользователя ---
 
         if not skip_quarantine and non_latin_cyrillic_count > 5:  # Используйте константу из config
-            msg_to_master_lines = [
-                f"Сообщение от нового пользователя ({str(time_passed).split('.')[0]} после входа):",
-                f"ID chat: {chat_display}",
-                f"ID: {sender_id}",
-                f"Имя: {user_data.get('username', 'N/A')}",
-                f"Хэндл: {user_data.get('user_handle', 'N/A')}",
-                f"Топик: {topic_name}",
-                f"Текст (ID: {message.message_id}):\n```\n{text}\n```",  # Не экранируем Markdown для логов/принта
-                f"Non-latin/cyrillic symbols detected"
-            ]
-            await message.delete()
-            # Отправляем предупреждение Дяди Стёпы в чат с автоудалением через 30 секунд
-            await self.send_quarantine_warning(chat_id)
+            await self._safe_delete_message(message)
+            # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
+            await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
             permissions = types.ChatPermissions(can_send_messages=False)
             await self.bot.restrict_chat_member(chat_id, sender_id, permissions=permissions)
             logging.info(f"Пользователь {sender_id} ограничен (только чтение). Причина: non-latin/cyrillic symbols")
             # Обновляем статус в менеджере ПОСЛЕ успешного ограничения
             await self.user_manager.update_user_status(sender_id, "restricted", "Спецсимволы (не лат/кир)")
 
-            final_msg_to_master = "\n".join(msg_to_master_lines)
-            # Экранируем для Markdown (TextProcessor.fix_markdown - ваша функция)
-            formatted_report = TextProcessor.fix_markdown(final_msg_to_master)
-            
+            formatted_report = self._format_master_quarantine_report(
+                time_passed, chat_display, sender_id, user_data, topic_name, message.message_id, text, "Non-latin/cyrillic symbols detected"
+            )
             kb = InlineKeyboardMarkup(inline_keyboard=[[
                InlineKeyboardButton(text="✅ Разблокировать и снять с карантина", callback_data=f"restore:{sender_id}")
             ]])
-            await self.notify_master(formatted_report, parse_mode="Markdown", reply_markup=kb)
+            await self.notify_master(formatted_report, parse_mode="HTML", reply_markup=kb)
 
             return
 
-        usdt_usdc=TextProcessor.contains_usdt_or_usdc(text)
-        if not skip_quarantine and usdt_usdc:
-            msg_to_master_lines = [
-                f"Сообщение от нового пользователя ({str(time_passed).split('.')[0]} после входа):",
-                f"ID chat: {chat_display}",
-                f"ID: {sender_id}",
-                f"Имя: {user_data.get('username', 'N/A')}",
-                f"Хэндл: {user_data.get('user_handle', 'N/A')}",
-                f"Топик: {topic_name}",
-                f"Текст (ID: {message.message_id}):\n```\n{text}\n```",  # Не экранируем Markdown для логов/принта
-                f"USDT/ USDC"
-            ]
-            await message.delete()
-            # Отправляем предупреждение Дяди Стёпы в чат с автоудалением через 30 секунд
-            await self.send_quarantine_warning(chat_id)
+        usdt_usdc = TextProcessor.contains_usdt_or_usdc(text)
+        if usdt_usdc:
+            await self._safe_delete_message(message)
+            # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
+            await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
             permissions = types.ChatPermissions(can_send_messages=False)
             await self.bot.restrict_chat_member(chat_id, sender_id, permissions=permissions)
             logging.info(f"Пользователь {sender_id} ограничен (только чтение). Причина: usdt usdc")
             # Обновляем статус в менеджере ПОСЛЕ успешного ограничения
             await self.user_manager.update_user_status(sender_id, "restricted", "USDT/USDC")
 
-            final_msg_to_master = "\n".join(msg_to_master_lines)
-            # Экранируем для Markdown (TextProcessor.fix_markdown - ваша функция)
-            formatted_report = TextProcessor.fix_markdown(final_msg_to_master)
-            
+            formatted_report = self._format_master_quarantine_report(
+                time_passed, chat_display, sender_id, user_data, topic_name, message.message_id, text, "USDT/USDC"
+            )
             kb = InlineKeyboardMarkup(inline_keyboard=[[
                InlineKeyboardButton(text="✅ Разблокировать и снять с карантина", callback_data=f"restore:{sender_id}")
             ]])
-            await self.notify_master(formatted_report, parse_mode="Markdown", reply_markup=kb)
+            await self.notify_master(formatted_report, parse_mode="HTML", reply_markup=kb)
 
             return
 
@@ -1651,19 +1423,10 @@ class TelegramBot:
                 logging.warning(f"Обнаружено {min_repetition_count} одинаковых сообщения подряд от {sender_id}.")
 
         if not skip_quarantine and text_repeated:
-            msg_to_master_lines = [
-                f"Сообщение от нового пользователя ({str(time_passed).split('.')[0]} после входа):",
-                f"ID chat: {chat_display}",
-                f"ID: {sender_id}",
-                f"Имя: {user_data.get('username', 'N/A')}",
-                f"Хэндл: {user_data.get('user_handle', 'N/A')}",
-                f"Текст (ID: {message.message_id}):\n```\n{text}\n```",  # Не экранируем Markdown для логов/принта
-                f"3 messages the same"
-            ]
             # Удаляем текущее сообщение
-            await message.delete()
-            # Отправляем предупреждение Дяди Стёпы в чат с автоудалением через 30 секунд
-            await self.send_quarantine_warning(chat_id)
+            await self._safe_delete_message(message)
+            # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
+            await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
             deleted_count = 0
             logging.warning(f"Удаление предыдущих сообщений ({message_ids_history}) от {sender_id} из-за повторов.")
             for msg_id in message_ids_history:
@@ -1681,45 +1444,37 @@ class TelegramBot:
             logging.info(f"Пользователь {sender_id} ограничен (только чтение). Причина: repeated messages")
             await self.user_manager.update_user_status(sender_id, "restricted", "Повтор сообщений")
 
-            final_msg_to_master = "\n".join(msg_to_master_lines)
-            # Экранируем для Markdown (TextProcessor.fix_markdown - ваша функция)
-            formatted_report = TextProcessor.fix_markdown(final_msg_to_master)
-            
+            formatted_report = self._format_master_quarantine_report(
+                time_passed, chat_display, sender_id, user_data, topic_name, message.message_id, text, "3 messages the same"
+            )
             kb = InlineKeyboardMarkup(inline_keyboard=[[
                InlineKeyboardButton(text="✅ Разблокировать и снять с карантина", callback_data=f"restore:{sender_id}")
             ]])
-            await self.notify_master(formatted_report, parse_mode="Markdown", reply_markup=kb)
+            await self.notify_master(formatted_report, parse_mode="HTML", reply_markup=kb)
 
             return
         spam_prediction = self.spam_detector.make_spam_prediction(text)
         if not skip_quarantine and spam_prediction == 1:
-            msg_to_master_lines = [
-                f"Сообщение от нового пользователя ({str(time_passed).split('.')[0]} после входа):",
-                f"ID chat: {chat_display}",
-                f"ID: {sender_id}",
-                f"Имя: {user_data.get('username', 'N/A')}",
-                f"Хэндл: {user_data.get('user_handle', 'N/A')}",
-                f"Текст (ID: {message.message_id}):\n```\n{text}\n```",  # Не экранируем Markdown для логов/принта
-                f"SPAM"
-            ]
-
-            await message.delete()
-            # Отправляем предупреждение Дяди Стёпы в чат с автоудалением через 30 секунд
-            await self.send_quarantine_warning(chat_id)
+            await self._safe_delete_message(message)
+            # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
+            await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
             permissions = types.ChatPermissions(can_send_messages=False)
             await self.bot.restrict_chat_member(chat_id, sender_id, permissions=permissions)
             logging.info(f"Пользователь {sender_id} ограничен (только чтение). Причина: SPAM")
             # Обновляем статус в менеджере ПОСЛЕ успешного ограничения
             await self.user_manager.update_user_status(sender_id, "restricted", "ML-спам детектор")
 
-            final_msg_to_master = "\n".join(msg_to_master_lines)
-            # Экранируем для Markdown (TextProcessor.fix_markdown - ваша функция)
-            formatted_report = TextProcessor.fix_markdown(final_msg_to_master)
-            
+            formatted_report = self._format_master_quarantine_report(
+                time_passed, chat_display, sender_id, user_data, topic_name, message.message_id, text, "SPAM"
+            )
             kb = InlineKeyboardMarkup(inline_keyboard=[[
                InlineKeyboardButton(text="✅ Разблокировать и снять с карантина", callback_data=f"restore:{sender_id}")
             ]])
-            await self.notify_master(formatted_report, parse_mode="Markdown", reply_markup=kb)
+            await self.notify_master(formatted_report, parse_mode="HTML", reply_markup=kb)
+            return
+
+        # В топиках ads и parcels спам-проверки пропущены — не засчитываем такие сообщения для выхода из карантина
+        if skip_quarantine:
             return
 
         # Сохраняем текст в историю для проверки повторов в будущем
@@ -1842,11 +1597,33 @@ class TelegramBot:
             return
 
         # Исключение для топиков Объявления и Посылки
-        # Проверка правил этих топиков (тегов и тд) уже прошла успешно в check_topic_rules
+        # Проверка правил этих топиков (тегов и тд) уже прошла успешно в check_topic_rules,
+        # но явный USDT/USDC-спам в подписи к медиа от новичков всё равно блокируем.
         thread_id = message.message_thread_id
         if thread_id:
-            topic_type = await self.db_manager.get_topic_map(thread_id)
+            topic_type = await self.get_topic_type_cached(thread_id)
             if topic_type in ['ads', 'parcels']:
+                caption = message.caption or ""
+                if TextProcessor.contains_usdt_or_usdc(caption):
+                    await self._safe_delete_message(message)
+                    await self.send_quarantine_warning(message.chat.id, message_thread_id=thread_id)
+                    try:
+                        await self.bot.restrict_chat_member(
+                            message.chat.id, user_id, permissions=types.ChatPermissions(can_send_messages=False)
+                        )
+                        await self.user_manager.update_user_status(user_id, "restricted", "USDT/USDC (подпись медиа)")
+                    except Exception as e:
+                        logging.error(f"Ошибка ограничения {user_id} за USDT/USDC в медиа: {e}")
+                    kb = InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="✅ Разблокировать и снять с карантина", callback_data=f"restore:{user_id}")
+                    ]])
+                    await self.notify_master(
+                        f"🚫 Пользователь {html.escape(user_data.get('username') or 'N/A')} (<code>{user_id}</code>) "
+                        f"ограничен в топике <b>{html.escape(topic_type)}</b>.\nПричина: <b>USDT/USDC в подписи медиа</b>\n"
+                        f"<pre>{html.escape(caption[:1000])}</pre>",
+                        parse_mode="HTML",
+                        reply_markup=kb,
+                    )
                 return
 
         chat_id = message.chat.id
@@ -1855,10 +1632,10 @@ class TelegramBot:
         try:
             # Сначала записываем медиа в историю
             await self.user_manager.update_user_text(user_id, "medioFuck", message.message_id)
-            await message.delete()
+            await self._safe_delete_message(message)
             
-            # Отправляем предупреждение Дяди Стёпы в чат с автоудалением через 30 секунд
-            await self.send_quarantine_warning(chat_id)
+            # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
+            await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
             
             # Получаем обновлённые данные для проверки повторов
             async with self.user_manager.new_users_lock:
@@ -1912,12 +1689,13 @@ class TelegramBot:
                 logging.error(f"Не удалось отправить сообщение об ошибке мастеру: {e_inner}", exc_info=True)
 
     async def save_user_state(self):
-        """Немедленно сохраняет текущее состояние пользователей в БД"""
-        try:
-            current_users_state = await self.user_manager.get_all_users_data()
-            await self.db_manager.save_users_to_db(current_users_state)
-        except Exception as e:
-            logging.error(f"Ошибка немедленного сохранения состояния: {e}", exc_info=True)
+        """Немедленно и последовательно сохраняет текущее состояние пользователей в БД"""
+        async with self._save_lock:
+            try:
+                current_users_state = await self.user_manager.get_all_users_data()
+                await self.db_manager.save_users_to_db(current_users_state)
+            except Exception as e:
+                logging.error(f"Ошибка немедленного сохранения состояния: {e}", exc_info=True)
 
     async def send_hourly_report(self):
         """Фоновая задача для очистки старых пользователей и сохранения БД."""
@@ -1982,8 +1760,13 @@ class TelegramBot:
         # await asyncio.sleep(1)  # Небольшая пауза
         if self.webhook_url:
             try:
-                await bot.set_webhook(f"{self.webhook_url}{self.webhook_path}", drop_pending_updates=True)
-                log_message = f"Вебхук установлен на: {self.webhook_url}{self.webhook_path}"
+                allowed = self.dp.resolve_used_update_types()
+                await bot.set_webhook(
+                    f"{self.webhook_url}{self.webhook_path}",
+                    drop_pending_updates=True,
+                    allowed_updates=allowed,
+                )
+                log_message = f"Вебхук установлен на: {self.webhook_url}{self.webhook_path} (updates: {allowed})"
                 logging.info(log_message)
                 print(log_message)
                 await self.notify_master("Бот запущен/перезапущен и вебхук установлен.", bot_instance=bot)
@@ -2034,7 +1817,8 @@ class TelegramBot:
             except Exception:
                 pass
 
-        # Закрываем сессию бота (если используется ClientSession)
+        # Закрываем пул БД и сессию бота
+        await self.db_manager.close_pool()
         if bot.session:
             await bot.session.close()
             logging.info("Сессия бота закрыта.")
@@ -2042,206 +1826,6 @@ class TelegramBot:
         logging.info(log_message)
         print(log_message)
 
-
-    async def handle_index(self, request):
-        """Обработчик для корневого URL ('/') — таблица с пользователями"""
-        import hashlib
-        
-        all_users = []
-        now = datetime.now(timezone.utc)
-        
-        async with self.user_manager.new_users_lock:
-            for user_id, data in self.user_manager.new_users.items():
-                status = data.get('status', 'unknown')
-                join_time = data.get('join_time')
-                texts = data.get('text', [])
-                
-                # Время в карантине
-                if isinstance(join_time, datetime):
-                    join_str = join_time.strftime('%d.%m %H:%M')
-                    td = now - join_time.astimezone(timezone.utc)
-                    time_str = f"{td.days}д {td.seconds//3600}ч"
-                else:
-                    join_str = "N/A"
-                    time_str = "N/A"
-                
-                # Причина блокировки (используем сохранённую причину)
-                reason = data.get('restrict_reason', '')
-                if not reason and status == 'restricted':
-                    reason = "Неизвестно"  # Для старых записей без причины
-                
-                # Сообщения (последние 3, до 50 символов каждое)
-                msgs = [html.escape(str(t)[:50]) for t in texts[-3:] if t != "medioFuck"]
-                
-                all_users.append({
-                    'id': user_id,
-                    'name': html.escape(data.get('username', 'N/A')[:20]),
-                    'handle': html.escape(data.get('user_handle', '')[:15]),
-                    'status': status,
-                    'join': join_str,
-                    'time': time_str,
-                    'clean': data.get('clean_messages', 0),
-                    'reason': html.escape(reason) if reason else '',
-                    'msgs': msgs,
-                    'msg_count': len(texts)
-                })
-        
-        # Хэш для определения изменений
-        data_hash = hashlib.md5(str([(u['id'], u['status'], u['msg_count']) for u in all_users]).encode()).hexdigest()[:8]
-        
-        # Статистика
-        q_count = sum(1 for u in all_users if u['status'] == 'member')
-        b_count = sum(1 for u in all_users if u['status'] == 'restricted')
-        
-        # Генерация строк таблицы
-        rows = []
-        for u in all_users:
-            status_badge = '🔒' if u['status'] == 'member' else '🚫' if u['status'] == 'restricted' else '❓'
-            status_class = 'quarantine' if u['status'] == 'member' else 'blocked' if u['status'] == 'restricted' else ''
-            msgs_html = '<br>'.join(u['msgs']) if u['msgs'] else '<i>нет</i>'
-            
-            rows.append(f'''<tr class="{status_class}" onclick="toggleDetails(this)">
-<td>{status_badge}</td><td><code>{u['id']}</code></td><td>{u['name']}</td><td>{u['handle']}</td>
-<td>{u['join']}</td><td>{u['time']}</td><td>{u['clean']}/2</td><td>{u['reason']}</td><td>{u['msg_count']}</td>
-</tr><tr class="details"><td colspan="9"><div class="msgs">{msgs_html}</div></td></tr>''')
-        
-        table_html = ''.join(rows) if rows else '<tr><td colspan="9" class="empty">Нет пользователей</td></tr>'
-
-        html_content = f'''<!DOCTYPE html><html lang="ru"><head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>🛡️ Dashboard</title>
-<style>
-*{{margin:0;padding:0;box-sizing:border-box}}
-body{{font-family:system-ui,sans-serif;background:#0f0f1a;color:#ccc;padding:15px}}
-h1{{text-align:center;color:#667eea;margin-bottom:20px;font-size:1.5rem}}
-.stats{{display:flex;justify-content:center;gap:30px;margin-bottom:20px}}
-.stat{{text-align:center}}.stat b{{font-size:1.8rem;display:block}}
-.stat.q b{{color:#ffc107}}.stat.b b{{color:#ff5252}}
-table{{width:100%;border-collapse:collapse;font-size:0.85rem}}
-th,td{{padding:8px 6px;text-align:left;border-bottom:1px solid #222}}
-th{{background:#1a1a2e;color:#888;font-weight:500;position:sticky;top:0}}
-tr.quarantine{{background:rgba(255,193,7,0.05)}}
-tr.blocked{{background:rgba(255,82,82,0.05)}}
-tr:hover:not(.details){{background:rgba(255,255,255,0.05);cursor:pointer}}
-tr.details{{display:none}}tr.details.show{{display:table-row}}
-tr.details td{{background:#1a1a2e;padding:12px}}
-.msgs{{color:#888;font-size:0.8rem;line-height:1.6}}
-code{{background:#252540;padding:2px 6px;border-radius:3px;color:#667eea;font-size:0.8rem}}
-.empty{{text-align:center;color:#555;padding:40px}}
-.footer{{text-align:center;color:#333;margin-top:20px;font-size:0.75rem}}
-.hash{{color:#444}}
-</style>
-<script>
-let lastHash="{data_hash}";
-function toggleDetails(row){{let d=row.nextElementSibling;d.classList.toggle('show')}}
-async function checkUpdates(){{
-try{{let r=await fetch('/api/hash');let h=await r.text();
-if(h!==lastHash){{location.reload()}}}}catch(e){{}}
-setTimeout(checkUpdates,30000)}}
-setTimeout(checkUpdates,30000);
-</script>
-</head><body>
-<div style="text-align: right; margin-bottom: 10px;">
-<a href="/limits" style="color: #667eea; text-decoration: none; border: 1px solid #667eea; padding: 5px 10px; border-radius: 5px;">⏳ Дашборд Лимитов</a>
-</div>
-<h1>🛡️ Anti-Spam Dashboard</h1>
-<div class="stats">
-<div class="stat q"><b>{q_count}</b>На карантине</div>
-<div class="stat b"><b>{b_count}</b>Заблокировано</div>
-</div>
-<table>
-<tr><th>⚡</th><th>ID</th><th>Имя</th><th>Хэндл</th><th>Вступил</th><th>Время</th><th>✓</th><th>Причина</th><th>Сообщ</th></tr>
-{table_html}
-</table>
-<div class="footer">Обновление: {datetime.now().strftime('%H:%M:%S')} <span class="hash">#{data_hash}</span></div>
-</body></html>'''
-        
-        return web.Response(text=html_content, content_type='text/html', charset='utf-8')
-
-    async def handle_limits(self, request):
-        """Обработчик для URL ('/limits') — таблица ограничений по времени"""
-        limits = await self.db_manager.get_all_topic_limits()
-        now = datetime.now(timezone.utc)
-        
-        rows = []
-        for limit in limits:
-            user_id = limit['user_id']
-            username = limit.get('username') or 'Неизвестно'
-            handle = limit.get('user_handle') or ''
-            topic_type = limit['topic_type']
-            last_msg_time = limit['last_msg_time']
-            if last_msg_time.tzinfo is None:
-                last_msg_time = last_msg_time.replace(tzinfo=timezone.utc)
-                
-            limit_hours = 24 if topic_type == 'ads' else 72
-            time_passed = now - last_msg_time
-            hours_passed = time_passed.total_seconds() / 3600
-            
-            # Статус блокировки
-            is_blocked = hours_passed < limit_hours
-            status_badge = '🔴' if is_blocked else '🟢'
-            status_class = 'blocked' if is_blocked else 'quarantine'
-            
-            if is_blocked:
-                left_hours = int(limit_hours - hours_passed)
-                left_mins = int((limit_hours - hours_passed - left_hours) * 60)
-                status_text = f"Осталось {left_hours}ч {left_mins}м"
-            else:
-                status_text = "Лимит прошел"
-                
-            time_str = last_msg_time.strftime('%d.%m %H:%M')
-            
-            rows.append(f'''<tr class="{status_class}">
-<td>{status_badge}</td><td><code>{user_id}</code></td><td>{html.escape(username)}</td><td>{html.escape(handle)}</td><td>{topic_type}</td><td>{time_str}</td><td>{status_text}</td>
-</tr>''')
-        
-        table_html = ''.join(rows) if rows else '<tr><td colspan="7" class="empty">Нет активных лимитов</td></tr>'
-
-        html_content = f'''<!DOCTYPE html><html lang="ru"><head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>⏳ Лимиты Дашборд</title>
-<style>
-*{{margin:0;padding:0;box-sizing:border-box}}
-body{{font-family:system-ui,sans-serif;background:#0f0f1a;color:#ccc;padding:15px}}
-h1{{text-align:center;color:#667eea;margin-bottom:20px;font-size:1.5rem}}
-table{{width:100%;border-collapse:collapse;font-size:0.85rem}}
-th,td{{padding:8px 6px;text-align:left;border-bottom:1px solid #222}}
-th{{background:#1a1a2e;color:#888;font-weight:500;position:sticky;top:0}}
-tr.quarantine{{background:rgba(40,167,69,0.05)}}
-tr.blocked{{background:rgba(255,82,82,0.05)}}
-tr:hover{{background:rgba(255,255,255,0.05)}}
-code{{background:#252540;padding:2px 6px;border-radius:3px;color:#667eea;font-size:0.8rem}}
-.empty{{text-align:center;color:#555;padding:40px}}
-.footer{{text-align:center;color:#333;margin-top:20px;font-size:0.75rem}}
-</style>
-<script>
-setTimeout(() => location.reload(), 30000);
-</script>
-</head><body>
-<div style="text-align: left; margin-bottom: 10px;">
-<a href="/" style="color: #667eea; text-decoration: none; border: 1px solid #667eea; padding: 5px 10px; border-radius: 5px;">🔙 Назад в Карантин</a>
-</div>
-<h1>⏳ Лимиты (Флуд-Контроль)</h1>
-<table>
-<tr><th>⚡</th><th>ID Пользователя</th><th>Имя</th><th>Хэндл</th><th>Тип топика</th><th>Последнее сообщение</th><th>Статус</th></tr>
-{table_html}
-</table>
-<div class="footer">Обновление: {datetime.now().strftime('%H:%M:%S')}</div>
-</body></html>'''
-        
-        return web.Response(text=html_content, content_type='text/html', charset='utf-8')
-
-    async def handle_api_hash(self, request):
-        """API для проверки изменений данных"""
-        import hashlib
-        async with self.user_manager.new_users_lock:
-            data = [(uid, d.get('status'), len(d.get('text', []))) 
-                    for uid, d in self.user_manager.new_users.items()]
-        h = hashlib.md5(str(data).encode()).hexdigest()[:8]
-        return web.Response(text=h, content_type='text/plain')
-    
-    async def health_check(self, request):
-        return web.Response(text="OK", status=200)
 
     async def main(self):
         # self.dp.startup.register(self.on_startup)
@@ -2251,20 +1835,18 @@ setTimeout(() => location.reload(), 30000);
         hourly_task = asyncio.create_task(self.send_hourly_report())
         logging.info("Фоновая задача очистки пользователей запущена.")
 
-        webhook_requests_handler = SimpleRequestHandler(
-            dispatcher=self.dp,
-            bot=self.bot,
-        )
-        webhook_requests_handler.register(app_aiogram, path=self.webhook_path)
-        setup_application(app_aiogram, self.dp, bot=self.bot)
+        if self.webhook_url:
+            webhook_requests_handler = SimpleRequestHandler(
+                dispatcher=self.dp,
+                bot=self.bot,
+            )
+            webhook_requests_handler.register(app_aiogram, path=self.webhook_path)
+            setup_application(app_aiogram, self.dp, bot=self.bot)
 
         port = int(os.environ.get('PORT', 8080))
         host = os.environ.get('HOST', '0.0.0.0')
 
-        app_aiogram.router.add_get('/', self.handle_index)
-        app_aiogram.router.add_get('/limits', self.handle_limits)
-        app_aiogram.router.add_get('/api/hash', self.handle_api_hash)
-        app_aiogram.router.add_get('/health',self.health_check)
+        self.dashboard.register_routes(app_aiogram)
 
         runner = web.AppRunner(app_aiogram)
         await runner.setup()
@@ -2273,7 +1855,13 @@ setTimeout(() => location.reload(), 30000);
         await site.start()
 
         try:
-            await asyncio.Event().wait()
+            if self.webhook_url:
+                await asyncio.Event().wait()
+            else:
+                await self.dp.start_polling(
+                    self.bot,
+                    allowed_updates=self.dp.resolve_used_update_types(),
+                )
         except (KeyboardInterrupt, SystemExit):
             logging.warning("Получен сигнал остановки...")
         finally:
