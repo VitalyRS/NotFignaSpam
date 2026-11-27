@@ -73,10 +73,16 @@ class WebDashboard:
                     time_str = "N/A"
 
                 reason = data.get('restrict_reason') or ''
+                media_count = sum(1 for t in texts if t == "medioFuck")
                 if not reason and status == 'restricted':
-                    reason = "Неизвестно"
+                    if media_count >= 3:
+                        reason = "3 медиа подряд"
+                    else:
+                        reason = "Ограничен вручную / до обновления"
 
-                msgs = [html.escape(str(t)[:50]) for t in texts[-3:] if t != "medioFuck"]
+                msgs = [html.escape(str(t)[:80]) for t in texts[-3:] if t != "medioFuck"]
+                if media_count > 0 and not msgs:
+                    msgs = [f"<i>[отправлено медиа: {media_count}]</i>"]
 
                 all_users.append({
                     'id': user_id,

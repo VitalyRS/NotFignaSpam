@@ -180,13 +180,15 @@ class UserManager:
 
         return removed_count
 
-    async def update_user_status(self, user_id, new_status, restrict_reason=None):
+    async def update_user_status(self, user_id, new_status, restrict_reason=None, clear_reason=False):
         """Обновляет статус пользователя по его ID и опционально причину ограничения."""
         updated = False
         async with self.new_users_lock:
             if user_id in self.new_users:
                 self.new_users[user_id]['status'] = new_status
-                if restrict_reason:
+                if clear_reason:
+                    self.new_users[user_id]['restrict_reason'] = None
+                elif restrict_reason:
                     self.new_users[user_id]['restrict_reason'] = restrict_reason
                 updated = True
 

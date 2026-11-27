@@ -198,6 +198,48 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
         await self.tb.handle_edited_message(ed)
         self.assertEqual(ed.delete.await_count, 1)
         self.assertEqual(self.tb.bot.restrict_chat_member.await_count, 1)
+        self.assertIn("buy https://spam.io", self.tb.user_manager.new_users[405]['text'])
+
+    async def test_chat_member_manual_restrict_sets_reason_and_unrestrict_clears(self):
+        self.tb.bot.id = 123456
+        await self.tb.user_manager.add_user(606, {
+            'username': 'User606',
+            'user_handle': '@u606',
+            'join_time': datetime.now(timezone.utc),
+            'notified': False,
+            'status': 'member',
+            'text': [],
+            'text_id': [],
+            'clean_messages': 0,
+        })
+        upd_restrict = SimpleNamespace(
+            chat=SimpleNamespace(id=-10012345),
+            date=datetime.now(timezone.utc),
+            from_user=SimpleNamespace(id=777, username="mod_admin", full_name="Mod Admin"),
+            old_chat_member=SimpleNamespace(status="member"),
+            new_chat_member=SimpleNamespace(
+                status="restricted",
+                can_send_messages=False,
+                user=SimpleNamespace(id=606, full_name="User606", username="u606"),
+            ),
+        )
+        await self.tb.handle_chat_member(upd_restrict)
+        self.assertEqual(self.tb.user_manager.new_users[606]['status'], 'restricted')
+        self.assertIn("@mod_admin", self.tb.user_manager.new_users[606]['restrict_reason'])
+
+        upd_unrestrict = SimpleNamespace(
+            chat=SimpleNamespace(id=-10012345),
+            date=datetime.now(timezone.utc),
+            from_user=SimpleNamespace(id=777, username="mod_admin", full_name="Mod Admin"),
+            old_chat_member=SimpleNamespace(status="restricted"),
+            new_chat_member=SimpleNamespace(
+                status="member",
+                user=SimpleNamespace(id=606, full_name="User606", username="u606"),
+            ),
+        )
+        await self.tb.handle_chat_member(upd_unrestrict)
+        self.assertEqual(self.tb.user_manager.new_users[606]['status'], 'member')
+        self.assertIsNone(self.tb.user_manager.new_users[606]['restrict_reason'])
 
     async def test_dashboard_basic_auth_and_actions(self):
         # Basic auth check

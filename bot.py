@@ -1135,8 +1135,26 @@ class TelegramBot:
                         await self.notify_master(
                             f"❌ Не удалось забанить пользователя {username} ({user_id}) с плохим ником/именем. Ошибка: {e}"
                         )
-            elif new_status=="restricted":
-                await self.user_manager.update_user_status( user_id, new_status)
+            elif new_status == "restricted":
+                actor = getattr(update, "from_user", None)
+                is_self_bot = actor is not None and actor.id == self.bot.id
+                if is_self_bot:
+                    # Причину выставит сам обработчик бота; не затираем её
+                    await self.user_manager.update_user_status(user_id, new_status)
+                else:
+                    actor_str = (
+                        f"@{actor.username}" if actor and actor.username
+                        else (actor.full_name if actor and actor.full_name else "Telegram/система")
+                    )
+                    can_send = getattr(update.new_chat_member, "can_send_messages", None)
+                    if can_send is False:
+                        reason = f"Ограничен вручную ({actor_str})"
+                    else:
+                        reason = f"Частичное ограничение ({actor_str})"
+                    await self.user_manager.update_user_status(user_id, new_status, reason)
+            elif new_status == "member" and old_status == "restricted":
+                # Админ вручную снял ограничения в Telegram
+                await self.user_manager.update_user_status(user_id, "member", clear_reason=True)
 
     def _format_master_quarantine_report(self, time_passed, chat_display, sender_id, user_data, topic_name, message_id, text, reason_str) -> str:
         """Формирует HTML-отчёт для администратора без риска сломать Markdown-парсинг."""
@@ -1202,6 +1220,7 @@ class TelegramBot:
             time_joined = time_joined.replace(tzinfo=timezone.utc)
         time_passed = datetime.now(timezone.utc) - time_joined
 
+        await self.user_manager.update_user_text(sender_id, text, message.message_id)
         await self._safe_delete_message(message)
         await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
         permissions = types.ChatPermissions(can_send_messages=False)
@@ -1331,14 +1350,16 @@ class TelegramBot:
                 filtered_entities.append(ent)
 
         if not skip_quarantine and (filtered_entities or has_link_preview or has_forward):
-            reason_str = "Entities/Скрытые ссылки/Форварды"
             if has_link_preview:
                 reason_str = "Скрытая ссылка (Link Preview)"
             elif has_forward:
                 reason_str = "Пересланное сообщение (Forward)"
             else:
-                reason_str = "Entities (ссылки/форматирование)"
+                ent_types = sorted({ent.type for ent in filtered_entities if getattr(ent, "type", None)})
+                ent_label = ", ".join(ent_types) if ent_types else "ссылки/форматирование"
+                reason_str = f"Entities ({ent_label})"
 
+            await self.user_manager.update_user_text(sender_id, text, message.message_id)
             await self._safe_delete_message(message)
             # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
             await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
@@ -1364,6 +1385,7 @@ class TelegramBot:
         # --- Обработка нового пользователя ---
 
         if not skip_quarantine and non_latin_cyrillic_count > 5:  # Используйте константу из config
+            await self.user_manager.update_user_text(sender_id, text, message.message_id)
             await self._safe_delete_message(message)
             # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
             await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
@@ -1385,6 +1407,7 @@ class TelegramBot:
 
         usdt_usdc = TextProcessor.contains_usdt_or_usdc(text)
         if usdt_usdc:
+            await self.user_manager.update_user_text(sender_id, text, message.message_id)
             await self._safe_delete_message(message)
             # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
             await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
@@ -1442,7 +1465,7 @@ class TelegramBot:
             permissions = types.ChatPermissions(can_send_messages=False)
             await self.bot.restrict_chat_member(chat_id, sender_id, permissions=permissions)
             logging.info(f"Пользователь {sender_id} ограничен (только чтение). Причина: repeated messages")
-            await self.user_manager.update_user_status(sender_id, "restricted", "Повтор сообщений")
+            await self.user_manager.update_user_status(sender_id, "restricted", "Повтор сообщений (3 подряд)")
 
             formatted_report = self._format_master_quarantine_report(
                 time_passed, chat_display, sender_id, user_data, topic_name, message.message_id, text, "3 messages the same"
@@ -1455,6 +1478,7 @@ class TelegramBot:
             return
         spam_prediction = self.spam_detector.make_spam_prediction(text)
         if not skip_quarantine and spam_prediction == 1:
+            await self.user_manager.update_user_text(sender_id, text, message.message_id)
             await self._safe_delete_message(message)
             # Отправляем предупреждение Дяди Стёпы в чат/топик с автоудалением через 30 секунд
             await self.send_quarantine_warning(chat_id, message_thread_id=thread_id)
