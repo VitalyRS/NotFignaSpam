@@ -733,7 +733,7 @@ class TelegramBot:
             if topic_type == 'parcels':
                 tags = ['#ищу', '#передам', '#еду', '#куда', '#из', '#возьму']
                 topic_title = "Посылки"
-                limit_hours = 72
+                limit_hours = 24
             elif topic_type == 'ads':
                 tags = ['#услуги', '#работа', '#квартира']
                 topic_title = "Объявления"
@@ -802,15 +802,7 @@ class TelegramBot:
         first_name = html.escape(message.from_user.first_name or "пользователь") if message.from_user else "пользователь"
 
         try:
-            # news: только для чтения (кроме master_id и /no_filter)
-            if topic_type == 'news':
-                await self._send_temp_topic_warning(
-                    message,
-                    f"📢 Привет, {first_name}! Раздел «Новости и Налоги» работает в режиме «только чтение».\n"
-                    f"Обсуждение новостей переносим в «Болталку»."
-                )
-                await self._safe_delete_message(message)
-                return True
+            # news: комментарии и обсуждения разрешены (действуют стандартные правила антиспама)
 
             # visa, sos, feedback: no video, video_note, voice
             if topic_type in ['visa', 'sos', 'feedback']:
@@ -848,11 +840,11 @@ class TelegramBot:
                     await self._safe_delete_message(message)
                     return True
 
-                # Flood control 72h
-                if not await self.db_manager.check_topic_limit(user_id, topic_type, 72, message.from_user.first_name, message.from_user.username):
+                # Flood control 24h
+                if not await self.db_manager.check_topic_limit(user_id, topic_type, 24, message.from_user.first_name, message.from_user.username):
                     await self._send_temp_topic_warning(
                         message,
-                        f"⏳ Привет, {first_name}! В топике «Посылки» можно писать не чаще 1 раза в 72 часа.\n\n"
+                        f"⏳ Привет, {first_name}! В топике «Посылки» можно писать не чаще 1 раза в 24 часа.\n\n"
                         f"Ваше сообщение было удалено. Пожалуйста, подождите перед следующей публикацией."
                     )
                     await self._safe_delete_message(message)
@@ -1732,6 +1724,10 @@ class TelegramBot:
                     logging.info(f"Ежечасная очистка: удалено {removed_count} пользователей.")
                 else:
                     logging.info("Ежечасная очистка: нет пользователей для удаления.")
+
+                removed_limits = await self.db_manager.clean_expired_topic_limits()
+                if removed_limits > 0:
+                    logging.info(f"Ежечасная очистка: удалено {removed_limits} истёкших флуд-лимитов.")
 
                 # !!! Получаем АКТУАЛЬНОЕ состояние пользователей ПОСЛЕ очистки !!!
                 current_users_state = await self.user_manager.get_all_users_data()

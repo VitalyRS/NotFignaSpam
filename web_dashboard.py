@@ -182,11 +182,12 @@ setTimeout(checkUpdates,30000);
         return web.Response(text=html_content, content_type='text/html', charset='utf-8')
 
     async def handle_limits(self, request: web.Request):
-        """Обработчик для URL ('/limits') — таблица ограничений по времени."""
+        """Обработчик для URL ('/limits') — таблица активных ограничений по времени."""
         auth_err = _check_basic_auth(request)
         if auth_err is not None:
             return auth_err
 
+        await self.tb.db_manager.clean_expired_topic_limits()
         limits = await self.tb.db_manager.get_all_topic_limits()
         now = datetime.now(timezone.utc)
 
@@ -200,20 +201,18 @@ setTimeout(checkUpdates,30000);
             if last_msg_time.tzinfo is None:
                 last_msg_time = last_msg_time.replace(tzinfo=timezone.utc)
 
-            limit_hours = 24 if topic_type == 'ads' else 72
+            limit_hours = 24
             time_passed = now - last_msg_time
             hours_passed = time_passed.total_seconds() / 3600
 
-            is_blocked = hours_passed < limit_hours
-            status_badge = '🔴' if is_blocked else '🟢'
-            status_class = 'blocked' if is_blocked else 'quarantine'
+            if hours_passed >= limit_hours:
+                continue
 
-            if is_blocked:
-                left_hours = int(limit_hours - hours_passed)
-                left_mins = int((limit_hours - hours_passed - left_hours) * 60)
-                status_text = f"Осталось {left_hours}ч {left_mins}м"
-            else:
-                status_text = "Лимит прошел"
+            status_badge = '🔴'
+            status_class = 'blocked'
+            left_hours = int(limit_hours - hours_passed)
+            left_mins = int((limit_hours - hours_passed - left_hours) * 60)
+            status_text = f"Осталось {left_hours}ч {left_mins}м"
 
             time_str = last_msg_time.strftime('%d.%m %H:%M')
             safe_topic = html.escape(str(topic_type))

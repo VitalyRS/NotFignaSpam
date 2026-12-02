@@ -194,6 +194,19 @@ class DatabaseManager:
                 WHERE user_id = $1 AND topic_type = $2
             ''', user_id, topic_type)
 
+    async def clean_expired_topic_limits(self) -> int:
+        """Удаляет истёкшие лимиты из topic_limits (ads и parcels > 24ч). Возвращает число удалённых строк."""
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            res = await conn.execute('''
+                DELETE FROM topic_limits
+                WHERE last_msg_time < NOW() - INTERVAL '24 hours'
+            ''')
+            try:
+                return int(res.split()[-1])
+            except (ValueError, IndexError):
+                return 0
+
     async def get_all_topic_limits(self) -> list:
         """Возвращает все текущие лимиты для отрисовки в дашборде."""
         pool = await self._get_pool()

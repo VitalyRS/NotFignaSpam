@@ -145,14 +145,14 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c2.delete.await_count, 0)
         self.assertEqual(c3.delete.await_count, 0)
 
-    async def test_news_topic_readonly_and_admin_exempt(self):
-        # Regular user in news -> deleted
-        n1 = make_msg(30, uid=303, text="привет", thread_id=30)
-        self.assertTrue(await self.tb.check_topic_rules(n1))
-        self.assertEqual(n1.delete.await_count, 1)
+    async def test_news_comments_allowed_and_admin_exempt(self):
+        # Regular user in news -> comments allowed
+        n1 = make_msg(30, uid=303, text="интересная новость!", thread_id=30)
+        self.assertFalse(await self.tb.check_topic_rules(n1))
+        self.assertEqual(n1.delete.await_count, 0)
 
-        # Chat admin (777) in news -> allowed!
-        n2 = make_msg(31, uid=777, text="важная новость", thread_id=30)
+        # Chat admin (777) in ads without tag -> allowed!
+        n2 = make_msg(31, uid=777, text="важное объявление без тега", thread_id=10)
         self.assertFalse(await self.tb.check_topic_rules(n2))
         self.assertEqual(n2.delete.await_count, 0)
 
@@ -278,6 +278,30 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
             resp2 = await self.tb.dashboard.handle_api_reset_limit(req_reset)
             self.assertEqual(resp2.status, 200)
             self.assertNotIn((505, "ads"), self.limits)
+
+            # /limits auto-cleans expired limits and hides expired entries
+            self.tb.db_manager.clean_expired_topic_limits = AsyncMock(return_value=1)
+            self.tb.db_manager.get_all_topic_limits = AsyncMock(return_value=[
+                {
+                    "user_id": 801,
+                    "username": "ActiveUser",
+                    "user_handle": "@act",
+                    "topic_type": "ads",
+                    "last_msg_time": datetime.now(timezone.utc) - timedelta(hours=2),
+                },
+                {
+                    "user_id": 802,
+                    "username": "ExpiredUser",
+                    "user_handle": "@exp",
+                    "topic_type": "ads",
+                    "last_msg_time": datetime.now(timezone.utc) - timedelta(hours=30),
+                },
+            ])
+            resp_limits = await self.tb.dashboard.handle_limits(req_ok)
+            self.assertEqual(resp_limits.status, 200)
+            self.assertEqual(self.tb.db_manager.clean_expired_topic_limits.await_count, 1)
+            self.assertIn("ActiveUser", resp_limits.text)
+            self.assertNotIn("ExpiredUser", resp_limits.text)
         finally:
             os.environ.pop("DASHBOARD_PASSWORD", None)
             os.environ.pop("DASHBOARD_USER", None)
